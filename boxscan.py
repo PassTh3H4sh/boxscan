@@ -389,7 +389,7 @@ def resolve_box_dir(args: argparse.Namespace) -> Path:
         return parent / args.name
     box_dir = Path(args.out).expanduser().resolve() if args.out != "." else cwd
     if is_vault(box_dir) and (box_dir / "boxes").is_dir():
-        die("you are in the vault root, not a box folder.\n    cd boxes/<name> && oscp-scan -t TARGET\n    or: oscp-scan -t TARGET -n <name> -o boxes")
+        die("you are in the vault root, not a box folder.\n    cd boxes/<name> && boxscan -t TARGET\n    or: boxscan -t TARGET -n <name> -o boxes")
     return box_dir
 
 def main() -> None:
