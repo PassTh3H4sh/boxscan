@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +19,9 @@ except ImportError:
     yaml = None
 
 from lookat import hints_from_output, hints_from_services, uniq_hints, write_look_at
+from ui import configure, hud as default_hud
+
+hud = default_hud
 
 BANNED_TOKENS = (
     "hydra", "sqlmap", "searchsploit", "msfconsole", "msfvenom",
@@ -30,14 +34,17 @@ UDP_SERVICES_CANDIDATES = (
 )
 
 def die(msg: str, code: int = 1) -> None:
-    print(f"[!] {msg}", file=sys.stderr)
+    try:
+        hud.error(msg)
+    except Exception:
+        print(f"[!] {msg}", file=sys.stderr)
     sys.exit(code)
 
 def log(msg: str) -> None:
-    print(f"[+] {msg}", flush=True)
+    hud.info(msg)
 
 def warn(msg: str) -> None:
-    print(f"[-] {msg}", flush=True)
+    hud.warn(msg)
 
 def load_yaml(path: Path) -> dict:
     if yaml is None:
@@ -237,17 +244,77 @@ def banned(cmd: str) -> bool:
     low = cmd.lower()
     return any(tok in low for tok in BANNED_TOKENS)
 
-def run_cmd(cmd: str, cwd: Path, timeout: int, dry_run: bool) -> tuple[int, str]:
+def run_cmd(cmd: str, cwd: Path, timeout: int, dry_run: bool, title: str = "", nmap_hook=None) -> tuple[int, str]:
+    label = title or cmd.split()[0]
     if dry_run:
-        log(f"DRY {cmd}")
+        hud.cmd(cmd, dry=True)
         return 0, ""
-    log(cmd)
+    hud.cmd(cmd)
+    started = time.time()
+    chunks: list[str] = []
     try:
-        proc = subprocess.run(cmd, shell=True, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
-        return proc.returncode, proc.stdout or ""
-    except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        return 124, out + f"\n[timeout after {timeout}s]"
+        proc = subprocess.Popen(
+            cmd,
+            shell=True,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+    except OSError as exc:
+        hud.fail(label, 1, time.time() - started)
+        return 1, str(exc)
+    assert proc.stdout is not None
+    timed_out = False
+    try:
+        while True:
+            if time.time() - started > timeout:
+                timed_out = True
+                proc.kill()
+                break
+            line = proc.stdout.readline()
+            if line:
+                chunks.append(line)
+                hud.on_scan_line(line, nmap_hook=nmap_hook)
+                continue
+            if proc.poll() is not None:
+                rest = proc.stdout.read()
+                if rest:
+                    chunks.append(rest)
+                    for extra in rest.splitlines(True):
+                        hud.on_scan_line(extra, nmap_hook=nmap_hook)
+                break
+            time.sleep(0.05)
+    except Exception:
+        proc.kill()
+        raise
+    leftover = ""
+    try:
+        leftover, _ = proc.communicate(timeout=2)
+    except Exception:
+        pass
+    if leftover:
+        chunks.append(leftover)
+        for extra in leftover.splitlines(True):
+            hud.on_scan_line(extra, nmap_hook=nmap_hook)
+    code = 124 if timed_out else (proc.returncode or 0)
+    out = "".join(chunks)
+    if timed_out:
+        out += f"\n[timeout after {timeout}s]"
+        code = 124
+    elapsed = time.time() - started
+    if code != 0:
+        hud.fail(label, code, elapsed)
+    else:
+        hud.ok(label, elapsed)
+    return code, out
+
+
+def with_nmap_stats(cmd: str) -> str:
+    if "--stats-every" in cmd:
+        return cmd
+    return cmd.replace("nmap", "nmap --stats-every 8s", 1)
 
 def ensure_box_layout(box_dir: Path, templates_box: Path | None) -> None:
     box_dir.mkdir(parents=True, exist_ok=True)
@@ -301,7 +368,15 @@ def run_nmap_tcp(ip: str, box_dir: Path, dry_run: bool, extra: str) -> str:
     scans = box_dir / "scans"
     scans.mkdir(exist_ok=True)
     cmd = f"{' '.join(nmap_bin(False))} -p- -sV -sC {ip} --open -oN {box_dir / 'nmap'} -oX {scans / 'nmap-tcp.xml'} {extra}".strip()
-    code, out = run_cmd(cmd, box_dir, timeout=60 * 45, dry_run=dry_run)
+    cmd = with_nmap_stats(cmd)
+    code, out = run_cmd(
+        cmd,
+        box_dir,
+        timeout=60 * 45,
+        dry_run=dry_run,
+        title="full TCP nmap",
+        nmap_hook=lambda frac, detail: hud.stage_progress(frac, detail),
+    )
     (scans / "nmap-tcp.console.txt").write_text(out, encoding="utf-8")
     if code != 0:
         warn(f"TCP nmap exited {code}")
@@ -313,19 +388,39 @@ def run_nmap_udp(ip: str, box_dir: Path, dry_run: bool, skip_rest: bool, extra: 
     cmds = []
     bin_ = " ".join(nmap_bin(True))
     cmd_top = f"{bin_} -sU --top-ports 100 --open -oN {box_dir / 'nmap_udp_top100'} -oX {scans / 'nmap-udp-top100.xml'} {extra} {ip}".strip()
+    cmd_top = with_nmap_stats(cmd_top)
     cmds.append(cmd_top)
-    code, out = run_cmd(cmd_top, box_dir, timeout=60 * 30, dry_run=dry_run)
+    hud.begin_stage(3, 6, "UDP top 100", 42.0, 13.0, "UDP discovery on nmap's most common 100 ports")
+    code, out = run_cmd(
+        cmd_top,
+        box_dir,
+        timeout=60 * 30,
+        dry_run=dry_run,
+        title="UDP top-100 nmap",
+        nmap_hook=lambda frac, detail: hud.stage_progress(frac, detail),
+    )
     (scans / "nmap-udp-top100.console.txt").write_text(out, encoding="utf-8")
     if code != 0:
         warn(f"UDP top-100 nmap exited {code}")
     if not skip_rest:
         cmd_rest = f"{bin_} -sU -p- --exclude-ports {top_csv} --open -oN {box_dir / 'nmap_udp_rest'} -oX {scans / 'nmap-udp-rest.xml'} {extra} {ip}".strip()
+        cmd_rest = with_nmap_stats(cmd_rest)
         cmds.append(cmd_rest)
+        hud.begin_stage(4, 6, "UDP remaining", 55.0, 15.0, "every UDP port except the top 100 — this is slow")
         log("UDP remaining scan covers every UDP port except nmap's top 100. This is slow.")
-        code, out = run_cmd(cmd_rest, box_dir, timeout=60 * 90, dry_run=dry_run)
+        code, out = run_cmd(
+            cmd_rest,
+            box_dir,
+            timeout=60 * 90,
+            dry_run=dry_run,
+            title="UDP remaining nmap",
+            nmap_hook=lambda frac, detail: hud.stage_progress(frac, detail),
+        )
         (scans / "nmap-udp-rest.console.txt").write_text(out, encoding="utf-8")
         if code != 0:
             warn(f"UDP remaining nmap exited {code}")
+    else:
+        hud.set_progress(70.0, "UDP remaining skipped")
     return cmds
 
 def merge_services(*groups: list[dict]) -> list[dict]:
@@ -350,6 +445,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--nmap-append", default="")
     p.add_argument("--timeout", type=int, default=600)
     p.add_argument("--no-hints", action="store_true", help="Do not write the Look at section")
+    p.add_argument("--plain", action="store_true", help="No color, no banner — old school [+] logs only")
     return p
 
 def is_vault(path: Path) -> bool:
@@ -393,9 +489,14 @@ def resolve_box_dir(args: argparse.Namespace) -> Path:
     return box_dir
 
 def main() -> None:
+    global hud
     args = build_parser().parse_args()
+    hud = configure(plain=args.plain)
     ip = args.target
     box_dir = resolve_box_dir(args)
+    hud.banner(target=ip, box_dir=str(box_dir), dry_run=args.dry_run)
+    hud.boot_sequence()
+    hud.begin_stage(1, 6, "init", 0.0, 5.0, "templates, wordlists, box folder")
     repo = detect_repo(args.repo)
     tool_dir = Path(__file__).resolve().parent
     cfg_path = tool_dir / "commands.yaml"
@@ -420,10 +521,17 @@ def main() -> None:
     ensure_box_layout(box_dir, templates_box)
     os.chdir(box_dir)
     log(f"box directory: {box_dir}")
+    hud.stage_progress(1.0, "box folder ready")
+    hud.begin_stage(2, 6, "TCP sweep", 5.0, 37.0, "full TCP -p- with version + default scripts")
     tcp_cmd = run_nmap_tcp(ip, box_dir, args.dry_run, args.nmap_append)
+    hud.stage_progress(1.0, "TCP sweep finished")
     udp_cmds: list[str] = []
     if not args.skip_udp:
         udp_cmds = run_nmap_udp(ip, box_dir, args.dry_run, args.skip_udp_rest, args.nmap_append)
+    else:
+        hud.set_progress(70.0, "UDP skipped")
+        log("UDP scans skipped")
+    hud.begin_stage(5, 6, "parse results", 70.0, 5.0, "reading nmap XML + writing General-Info.md")
     services = merge_services(
         parse_nmap_xml(box_dir / "scans" / "nmap-tcp.xml"),
         parse_nmap_xml(box_dir / "scans" / "nmap-udp-top100.xml"),
@@ -431,18 +539,41 @@ def main() -> None:
     )
     if not services and not args.dry_run:
         warn("no open ports parsed from nmap XML")
+    else:
+        log(f"parsed {len(services)} open / open|filtered service(s)")
+        for s in services:
+            hud.hit(f"{s['port']}/{s['proto']} {slug_service(s)} {(s.get('product') or '')}".strip())
     hostnames = [s.get("hostname") for s in services if s.get("hostname")]
     if hostnames:
         ctx_base["host"] = hostnames[0]
+        log(f"hostname from nmap: {hostnames[0]}")
     write_general_info(box_dir / "General-Info.md", ip, services, tcp_cmd, udp_cmds)
+    hud.stage_progress(1.0, "General-Info.md written")
     if args.skip_service_scans:
         log("skipping per-port enumeration")
         if not args.no_hints:
             write_look_at(box_dir / "General-Info.md", uniq_hints(hints_from_services(services, ip)))
+        hud.done(str(box_dir / "General-Info.md"))
         return
     catalog = cfg.get("commands", {})
     ran_smb = False
     all_hints = hints_from_services(services, ip) if not args.no_hints else []
+    planned: list[tuple[dict, str, dict]] = []
+    for svc in services:
+        tmpl = pick_template(svc, index)
+        ids = command_ids_for(svc, tmpl, cfg)
+        if slug_service(svc) in {"microsoft-ds", "netbios-ssn"} and ran_smb:
+            ids = [i for i in ids if i not in {"enum4linux", "enum4linux_ng", "smbclient_list", "nxc_smb", "nbtscan"}]
+        if slug_service(svc) in {"microsoft-ds", "netbios-ssn"}:
+            ran_smb = True
+        for cid in ids:
+            spec = catalog.get(cid)
+            if spec:
+                planned.append((svc, cid, spec))
+    total_jobs = max(1, len(planned))
+    hud.begin_stage(6, 6, "service enum", 75.0, 23.0, f"{len(services)} port(s), {len(planned)} one-liner(s)")
+    done_jobs = 0
+    ran_smb = False
     for svc in services:
         tmpl = pick_template(svc, index)
         ids = command_ids_for(svc, tmpl, cfg)
@@ -459,35 +590,42 @@ def main() -> None:
         ctx.update({"port": svc["port"], "proto": svc["proto"], "url": url_for(ip, svc)})
         nmap_snippet = f"{svc['port']}/{svc['proto']} {slug_service(svc)} {svc.get('product','')} {svc.get('version','')}".strip()
         append_section(dest, "NMAP", tcp_cmd if svc["proto"] == "tcp" else " ".join(udp_cmds), nmap_snippet)
+        log(f"enum {svc['port']}/{svc['proto']} {slug_service(svc)} → External/{stem}.md")
         for cid in ids:
             spec = catalog.get(cid)
             if not spec:
                 continue
+            title = spec.get("title", cid)
             binary = spec.get("bin")
             if binary and not which(binary):
-                warn(f"{binary} not installed — skip {cid}")
-                append_section(dest, spec.get("title", cid), spec.get("cmd", ""), f"SKIPPED: {binary} not in PATH")
+                hud.skip(title, f"{binary} not in PATH")
+                append_section(dest, title, spec.get("cmd", ""), f"SKIPPED: {binary} not in PATH")
+                done_jobs += 1
+                hud.stage_progress(done_jobs / total_jobs, f"{title} skipped")
                 continue
             cmd = format_cmd(spec["cmd"], ctx)
             if banned(cmd):
                 warn(f"blocked non-enum command: {cmd}")
+                done_jobs += 1
+                hud.stage_progress(done_jobs / total_jobs, f"{title} blocked")
                 continue
-            code, output = run_cmd(cmd, box_dir, timeout=args.timeout, dry_run=args.dry_run)
+            hud.stage_progress(done_jobs / total_jobs, f"{svc['port']}/{svc['proto']} · {title}")
+            code, output = run_cmd(cmd, box_dir, timeout=args.timeout, dry_run=args.dry_run, title=title)
             if code != 0:
                 output = (output or "") + f"\n[exit {code}]"
-            append_section(dest, spec.get("title", cid), cmd, output)
+            append_section(dest, title, cmd, output)
             if not args.no_hints:
-                all_hints.extend(hints_from_output(svc, spec.get("title", cid), output))
+                all_hints.extend(hints_from_output(svc, title, output))
+            done_jobs += 1
+            hud.stage_progress(done_jobs / total_jobs, f"{title} done")
     if not args.no_hints:
         final_hints = uniq_hints(all_hints)
         write_look_at(box_dir / "General-Info.md", final_hints)
         for line in final_hints:
-            log(f"look at: {line}")
+            hud.look(line)
         if not final_hints:
             log("look at: nothing obvious in enum output")
-    log("done")
-    log(f"notes: {box_dir / 'General-Info.md'}")
-    log("enum only — foothold stays in Exploit.md")
+    hud.done(str(box_dir / "General-Info.md"))
 
 if __name__ == "__main__":
     main()
